@@ -6,7 +6,18 @@
  * tokenizer below; every token is a `<span>` with a `tok-*` class.
  */
 
-import { ApiError, adminAuthHeaders, api, isEmbeddedMode, setCsrfToken } from './api.js';
+import {
+  ApiError,
+  adminAuthHeaders,
+  api,
+  getBearerToken,
+  isEmbeddedMode,
+  setBearerToken,
+  setCsrfToken,
+  setSessionRejectedHandler,
+} from './api.js';
+import { SessionBus, createBroadcastTransport } from './session-bus.js';
+import type { SessionClosedReason } from './session-bus.js';
 import { formatDateTime, formatRelative } from './format.js';
 import {
   DEFAULT_SETTINGS,
@@ -41,6 +52,15 @@ const SEARCH_DEBOUNCE_MS = 300;
 const DEFAULT_PAGE_SIZE = 50;
 const PAGE_SIZE_OPTIONS = [10, 25, 50, 100];
 const SESSION_MESSAGE = '会话未建立，请重新解锁';
+/**
+ * Embedded console with an unlocked gateway but no session token yet: a
+ * sibling DSH sidebar may still hand one over, so the unlock screen is a
+ * waiting room rather than a mandatory re-login.
+ */
+const SHARED_SESSION_HINT =
+  '网关已解锁。若你已在其他 DSH 会话的右侧栏登录，此处会自动同步；否则请输入密码。';
+const SHARED_SESSION_LOCKED_HINT =
+  '网关尚未解锁。在任意一个 DSH 会话的右侧栏解锁一次，其余会话会自动同步登录状态。';
 /** Live console stream: reconnect backoff, quiet-failure threshold, banner. */
 const LIVE_BACKOFF_MS = [1000, 2000, 5000, 10000];
 const LIVE_FAILURE_LIMIT = 3;
@@ -346,6 +366,11 @@ let lastSuccessAt = 0;
 let searchTimer: number | null = null;
 let listTicket = 0;
 let locking = false;
+/**
+ * Cross-document session sharing for the embedded DSH iframes (session-bus.ts).
+ * Null outside embedded mode or when BroadcastChannel is unavailable.
+ */
+let sessionBus: SessionBus | null = null;
 let countdownNode: HTMLSpanElement | null = null;
 
 /*
@@ -4098,6 +4123,33 @@ async function rejectProposal(proposalId: string): Promise<void> {
   }
 }
 
+/**
+ * Enter the approval console with the session this document now holds: either
+ * a fresh unlock or one adopted from a sibling DSH sidebar pane. Idempotent,
+ * so an adoption that arrives after the shell is already up is a no-op.
+ */
+function enterConsole(): void {
+  if (state.phase === 'shell') return;
+  lastSuccessAt = Date.now();
+  state.unlocked = true;
+  state.unlockedAt = Date.now();
+  state.screen = 'console';
+  resetSettingsUi();
+  state.view = 'pending';
+  state.q = '';
+  state.listError = null;
+  state.cards.clear();
+  state.proposals = [];
+  state.listLoading = true;
+  renderShell();
+  void loadSources();
+  void loadProposals();
+  void loadRuntimeSettings();
+  startLiveUpdates();
+  // Offer this session to the other console documents (embedded mode only).
+  sessionBus?.announce();
+}
+
 async function unlockWithPassword(
   password: string,
   errorNode: HTMLElement,
@@ -4105,22 +4157,7 @@ async function unlockWithPassword(
   try {
     const response = await api.unlock(password);
     setCsrfToken(response.csrfToken);
-    lastSuccessAt = Date.now();
-    state.unlocked = true;
-    state.unlockedAt = Date.now();
-    state.screen = 'console';
-    resetSettingsUi();
-    state.view = 'pending';
-    state.q = '';
-    state.listError = null;
-    state.cards.clear();
-    state.proposals = [];
-    state.listLoading = true;
-    renderShell();
-    void loadSources();
-    void loadProposals();
-    void loadRuntimeSettings();
-    startLiveUpdates();
+    enterConsole();
     return true;
   } catch (error) {
     showError(errorNode, describeUnlockError(error));
@@ -4165,18 +4202,56 @@ async function lockSession(message: string | null): Promise<void> {
   if (locking) return;
   locking = true;
   try {
+    let lockedOnServer = false;
     if (state.phase === 'shell') {
       try {
         await api.lock();
+        lockedOnServer = true;
       } catch {
         // The local session ends regardless of the network result.
       }
     }
     endLocalSession();
     renderUnlock(message);
+    // Tell the sibling DSH panes only when the gateway itself is locked; a
+    // failed request must not log the other documents out.
+    if (lockedOnServer) sessionBus?.close('locked');
   } finally {
     locking = false;
   }
+}
+
+/**
+ * Embedded mode: the DSH iframes share the gateway origin, so one unlock can
+ * serve every sidebar pane. The bus hands the in-memory Bearer session over a
+ * BroadcastChannel and never exposes it to the DSH page (another origin).
+ */
+function startSessionSharing(): void {
+  if (!isEmbeddedMode()) return;
+  const transport = createBroadcastTransport();
+  if (transport === null) return;
+  sessionBus = new SessionBus(transport, {
+    getToken: getBearerToken,
+    setToken: setBearerToken,
+    onClosed: (reason: SessionClosedReason) => {
+      if (state.phase !== 'shell') return;
+      handleSessionLost(
+        reason === 'locked'
+          ? '网关已在其他会话锁定，请重新解锁'
+          : '会话已在其他会话结束，请重新解锁',
+      );
+    },
+    onAdopted: () => {
+      // A sibling unlocked while this pane sat on the unlock screen (it may
+      // have believed the gateway was still locked), so take its session now.
+      if (state.phase === 'unlock') enterConsole();
+    },
+  });
+  sessionBus.start();
+  // A rejected Bearer session is gone for every pane: announce it once.
+  setSessionRejectedHandler(() => {
+    if (state.phase === 'shell') sessionBus?.close('invalid');
+  });
 }
 
 /* -------------------------------------------------------------------- boot */
@@ -4200,17 +4275,23 @@ async function refreshRootState(): Promise<void> {
     return;
   }
   if (!state.unlocked) {
-    renderUnlock(null);
+    // A locked gateway has no session to hand over, but the panes still share
+    // one login: whichever sidebar unlocks first syncs the rest.
+    renderUnlock(isEmbeddedMode() ? SHARED_SESSION_LOCKED_HINT : null);
     return;
   }
 
-  state.unlockedAt = Date.now();
-  state.listLoading = true;
-  renderShell();
-  void loadSources();
-  void loadProposals();
-  void loadRuntimeSettings();
-  startLiveUpdates();
+  if (isEmbeddedMode() && getBearerToken() === null) {
+    // Embedded panes authenticate with their own in-memory Bearer session (a
+    // cookie session has no CSRF token here), so take one from a sibling DSH
+    // sidebar before rendering the shell; otherwise wait for a password.
+    const adopted = await (sessionBus?.adopt() ?? Promise.resolve(null));
+    if (adopted === null && getBearerToken() === null) {
+      renderUnlock(SHARED_SESSION_HINT);
+      return;
+    }
+  }
+  enterConsole();
 }
 
 function postHello(): void {
@@ -4225,6 +4306,9 @@ function boot(): void {
   if (isEmbeddedMode()) {
     postHello();
     window.addEventListener('load', postHello, { once: true });
+    // Start listening before the first state probe so an unlock that lands
+    // while this pane boots is not missed.
+    startSessionSharing();
   }
   void refreshRootState();
 }

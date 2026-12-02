@@ -86,6 +86,31 @@ export function hasBearerToken(): boolean {
 }
 
 /**
+ * Read the in-memory Bearer session. Only the session bus (session-bus.ts)
+ * uses this to hand the session to sibling console documents in the same
+ * gateway origin; the token never leaves this document otherwise.
+ */
+export function getBearerToken(): string | null {
+  return bearerToken;
+}
+
+/** Adopt (or drop) the in-memory Bearer session from the session bus. */
+export function setBearerToken(token: string | null): void {
+  bearerToken = token;
+}
+
+let sessionRejectedHandler: (() => void) | null = null;
+
+/**
+ * Notified when the core rejects the in-memory Bearer session (expired, locked
+ * by another document, or restarted). The session bus listens so sibling
+ * documents drop their copies too instead of failing request by request.
+ */
+export function setSessionRejectedHandler(handler: (() => void) | null): void {
+  sessionRejectedHandler = handler;
+}
+
+/**
  * Headers for the live-event stream (`GET /v1/events`). Same-origin pages rely
  * on the HttpOnly session cookie (sent by `credentials: 'same-origin'`); the
  * embedded iframe has no readable cookie and attaches the in-memory Bearer
@@ -193,8 +218,10 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   if (!response.ok) {
     if (bearerToken !== null && (response.status === 401 || response.status === 403)) {
       // The core rejected the Bearer session (expired/locked/restarted). Never
-      // retry with a dead token; the UI returns to the unlock screen.
+      // retry with a dead token; the UI returns to the unlock screen and the
+      // session bus tells the other console documents to do the same.
       bearerToken = null;
+      sessionRejectedHandler?.();
     }
     const errorBody = isRecord(parsed) ? (parsed as ErrorBody) : null;
     const code =

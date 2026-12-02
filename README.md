@@ -70,6 +70,7 @@ flowchart LR
 
 - **四种客户端，一个 core**：Web SPA（同源托管）、Windows Electron 桌面端（托盘/单实例/自启）、DSH 插件（右侧边栏）、MCP stdio server（Hermes 等通用 Agent 框架）。
 - **响应式审批台**：SSE 推送，Agent 提交后页面秒级出现新提案（不是轮询）；桌面端窗口在托盘/最小化时用原生 Windows 通知提醒。
+- **登录一次、多面板共享**：DSH 侧边栏面板在跨源 iframe 里拿不到 Cookie，改用内存 Bearer；同一 core 下的所有面板通过 `BroadcastChannel` 交接会话，新开会话无需重复解锁，锁定/失效会同步广播（令牌不落任何持久化存储、不进 URL）。
 - **人工审批闭环**：批准前二次校验 SQL 摘要与策略版本；执行可取消；超时/过期自动收敛。
 - **Agent 体验**：`sql_submit_and_wait` —— 提交后等待人工批准并自动回读结果，但**绝不代批准**。
 - **凭据与权限**：Agent token `sag_…` 只在创建时显示一次，服务端只存 SHA-256；可在设置页随时吊销。

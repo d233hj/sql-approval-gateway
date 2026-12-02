@@ -7,14 +7,21 @@
  * If the host page's CSP blocks the frame, a degraded "open console" fallback
  * is shown with the reason.
  */
+// The module id must equal the package name: the Host composes a row per
+// active package under its manifest name and the browser registry looks the
+// row up by that id (`<id>/client` and the bare id resolve to the same
+// exports). A mismatch leaves the factory unowned and the row never mounts —
+// the tab silently disappears from the right sidebar.
+const PACKAGE_NAME = 'dsh-sql-approval';
+
 window.__ModuleLoader__.load({
-  id: '@sql-approval/dsh',
+  id: PACKAGE_NAME,
   factory(require) {
     const React = require('react');
     const h = React.createElement;
     const { useEffect, useMemo, useRef, useState } = React;
 
-    const TAB_ID = '@sql-approval/dsh';
+    const TAB_ID = PACKAGE_NAME;
     const TAB_KIND = 'sql-approval';
     const DEFAULT_CORE_URL = 'http://127.0.0.1:43119';
     const CONFIG_PATHS = ['/api/sql-approval/client-config', '/sql-approval/client-config'];
@@ -102,29 +109,48 @@ window.__ModuleLoader__.load({
       return `${coreUrl.replace(/\/+$/, '')}/?embed=1`;
     }
 
+    /**
+     * Ask the Host half where the gateway is.
+     *
+     * With the bundled gateway the Host starts core lazily and its port is chosen
+     * at startup, so the first read can legitimately fail (503 CORE_NOT_READY) for
+     * several seconds after page load. Retry until the Host answers a real URL
+     * before falling back to the fixed default port.
+     */
+    const CONFIG_DEADLINE_MS = 30_000;
+    const CONFIG_ATTEMPT_TIMEOUT_MS = 1_500;
+
     async function loadCoreUrl() {
       const override = normalizeCoreUrl(window.__SAG_URL__);
       if (override) return { url: override, fallback: false };
 
-      for (const path of CONFIG_PATHS) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 1500);
-        try {
-          const response = await fetch(path, {
-            method: 'GET',
-            credentials: 'same-origin',
-            cache: 'no-store',
-            signal: controller.signal,
-          });
-          if (!response.ok) continue;
-          const payload = await response.json();
-          const url = normalizeCoreUrl(payload && payload.core_url);
-          if (url) return { url, fallback: false };
-        } catch {
-          /* try the next path */
-        } finally {
-          clearTimeout(timer);
+      const deadline = Date.now() + CONFIG_DEADLINE_MS;
+      let delay = 400;
+      for (;;) {
+        for (const path of CONFIG_PATHS) {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), CONFIG_ATTEMPT_TIMEOUT_MS);
+          try {
+            const response = await fetch(path, {
+              method: 'GET',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              signal: controller.signal,
+            });
+            if (!response.ok) continue;
+            const payload = await response.json();
+            const url = normalizeCoreUrl(payload && payload.core_url);
+            if (url) return { url, fallback: false };
+          } catch {
+            /* try the next path, then retry after a pause */
+          } finally {
+            clearTimeout(timer);
+          }
         }
+
+        if (Date.now() >= deadline) break;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay = Math.min(Math.round(delay * 1.5), 3_000);
       }
 
       return { url: DEFAULT_CORE_URL, fallback: true };

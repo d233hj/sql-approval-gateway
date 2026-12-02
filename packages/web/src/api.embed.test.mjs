@@ -19,7 +19,9 @@ import {
   api,
   hasBearerToken,
   isEmbeddedMode,
+  setBearerToken,
   setCsrfToken,
+  setSessionRejectedHandler,
 } from './api.ts';
 
 const UNLOCK_BODY = {
@@ -209,6 +211,41 @@ test('非嵌入模式不请求、不保存、不发送 Bearer，仍走 Cookie + 
   const lockCall = firstCall('/v1/admin/lock');
   assert.equal(lockCall.headers.Authorization, undefined);
   assert.equal(lockCall.headers['X-SAG-CSRF'], 'csrf-token-1');
+});
+
+test('会话总线接管的令牌直接用于请求；401 触发一次失效回调并清除', async () => {
+  installEnvironment({
+    parentIsSelf: false,
+    search: '',
+    handler: (call) => {
+      if (call.url === '/v1/admin/proposals') return jsonResponse([]);
+      return jsonResponse({ code: 'UNAUTHENTICATED', message: 'nope' }, 401);
+    },
+  });
+
+  let rejected = 0;
+  setSessionRejectedHandler(() => {
+    rejected += 1;
+  });
+  try {
+    setBearerToken('adopted-token');
+    assert.equal(hasBearerToken(), true);
+    assert.deepEqual(adminAuthHeaders(), { Authorization: 'Bearer adopted-token' });
+
+    await api.listProposals({});
+    const listCall = firstCall('/v1/admin/proposals');
+    assert.equal(listCall.headers.Authorization, 'Bearer adopted-token');
+
+    await assert.rejects(api.listSources(), (error) => {
+      assert.equal(error.status, 401);
+      return true;
+    });
+    assert.equal(hasBearerToken(), false);
+    assert.equal(rejected, 1);
+    assert.deepEqual(adminAuthHeaders(), {});
+  } finally {
+    setSessionRejectedHandler(null);
+  }
 });
 
 test('实时事件流头：嵌入模式带 Bearer，非嵌入模式交给 Cookie', async () => {
